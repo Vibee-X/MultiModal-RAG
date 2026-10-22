@@ -1,6 +1,6 @@
 // Multimodal knowledge base: text passages, images, tables, audio transcripts.
 // Domain: space exploration (images are NASA / public-domain sources).
-window.CORPUS = [
+const CORPUS = [
   // ───────────────────────── TEXT ─────────────────────────
   { id: 't_curiosity', modality: 'text', title: 'Curiosity Rover (Mars Science Laboratory)', source: 'Mission brief',
     text: 'NASA\'s Curiosity rover landed in Gale Crater on Mars on August 6, 2012, using a rocket-powered sky crane. The car-sized rover has a mass of about 899 kg and is powered by a radioisotope thermoelectric generator (MMRTG). Its primary goal is to assess whether Mars ever had environmental conditions able to support microbial life. Curiosity has been climbing Mount Sharp (Aeolis Mons), studying layered sedimentary rock that records the planet\'s watery past. It regularly takes self-portraits stitched from dozens of images captured by the camera on its robotic arm.' },
@@ -128,7 +128,7 @@ window.CORPUS = [
 ];
 
 // Benchmark: queries with graded relevance judgements (2 = highly relevant, 1 = relevant).
-window.BENCH = [
+const BENCH = [
   { id: 'q1', q: 'What did Buzz Aldrin look like standing on the lunar surface?', intent: 'image', rel: { i_aldrin: 2, t_apollo11: 1, a_apollo: 1 } },
   { id: 'q2', q: 'When and where did the Curiosity rover land?', intent: 'text', rel: { t_curiosity: 2, b_mars: 2, i_mars: 1 } },
   { id: 'q3', q: 'Show me the giant storm on Jupiter', intent: 'image', rel: { i_jupiter: 2, t_grs: 2, t_juno: 1 } },
@@ -148,3 +148,8 @@ window.BENCH = [
   { id: 'q17', q: 'gold hexagonal mirror segments', intent: 'image', rel: { i_jwst: 2, t_jwst: 2, b_telescopes: 1 } },
   { id: 'q18', q: 'Which mission flew past Pluto and when did it launch?', intent: 'table', rel: { b_outer: 2, t_newhorizons: 2, i_pluto: 1 } }
 ];
+
+if (typeof window !== 'undefined') { window.CORPUS = CORPUS; window.BENCH = BENCH }
+if (typeof globalThis !== 'undefined') { globalThis.CORPUS = CORPUS; globalThis.BENCH = BENCH }
+if (typeof module !== 'undefined' && module.exports) { module.exports = { CORPUS, BENCH } }
+

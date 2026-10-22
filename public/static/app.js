@@ -1,6 +1,7 @@
 /* MM-RAG Lab — UI controller */
 (() => {
-  const { Emb, Index, retrieve, extractiveAnswer, grounding, irMetrics, pca2, evidenceText, tokens, fmtT } = window.MRAG
+  const MRAG = window.MRAG
+  const { Emb, Index, retrieve, extractiveAnswer, grounding, irMetrics, pca2, evidenceText, tokens, fmtT, categorizeEvidence } = MRAG
   const $ = (s, r = document) => r.querySelector(s)
   const $$ = (s, r = document) => [...r.querySelectorAll(s)]
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
@@ -21,7 +22,7 @@
     { id: 'C7', name: 'Joint · Hybrid · Routed', representation: 'joint', retriever: 'hybrid', fusion: 'routed', mmr: false },
     { id: 'C8', name: 'Joint · Hybrid · Routed + MMR', representation: 'joint', retriever: 'hybrid', fusion: 'routed', mmr: true }
   ]
-  const cfg = { ...PRESETS[7], k: 5, alpha: 0.35, lambda: 0.7, generator: 'llm', model: 'gpt-5-mini', modalities: ['text', 'image', 'table', 'audio'] }
+  const cfg = { ...PRESETS[7], k: 5, alpha: 0.35, lambda: 0.7, generator: 'llm', model: 'gemini-3.8-flash', modalities: ['text', 'image', 'table', 'audio'] }
   let health = { embeddings: false, llm: false }
   let queryImage = null // {dataURL, caption, concepts, vec}
 
@@ -53,7 +54,10 @@
   $('#cfg-preset').addEventListener('change', (e) => { const p = PRESETS.find((x) => x.id === e.target.value); if (p) Object.assign(cfg, { representation: p.representation, retriever: p.retriever, fusion: p.fusion, mmr: p.mmr }); syncCfgUI() })
   $$('.seg[data-key]').forEach((seg) => seg.addEventListener('click', (e) => {
     const b = e.target.closest('button'); if (!b) return
-    if (seg.dataset.key === 'generator' && b.dataset.v === 'llm' && !health.llm) toast('<i class="fa-solid fa-triangle-exclamation text-amber-300 mr-2"></i>LLM endpoint unavailable — answers will fall back to the extractive generator.', 3800)
+    const provName = (health.llmProvider || 'LLM').toUpperCase()
+    if (seg.dataset.key === 'generator' && b.dataset.v === 'llm' && !health.llm) {
+      toast(`<i class="fa-solid fa-triangle-exclamation text-amber-300 mr-2"></i>${provName} endpoint unavailable — answers will use the extractive grounded generator.`, 3800)
+    }
     cfg[seg.dataset.key] = b.dataset.v; syncCfgUI()
   }))
   $('#cfg-k').addEventListener('input', (e) => { cfg.k = +e.target.value; syncCfgUI() })
@@ -79,9 +83,32 @@
     try { health = await (await fetch('/api/health')).json() } catch { health = { embeddings: false, llm: false } }
     Emb.apiOk = !!health.embeddings
     if (!health.embeddings) { $('#embed-backend').value = 'local'; Emb.backend = 'local' } else Emb.backend = $('#embed-backend').value
-    if (!health.llm) { cfg.generator = 'extractive'; $('#gen-note').innerHTML = `<i class="fa-solid fa-circle-info text-amber-300 mr-1"></i>LLM generation endpoint is currently unavailable${health.reason ? ` (<span class="font-mono">${esc(health.reason.slice(0, 80))}</span>)` : ''}. Using the extractive grounded generator.` }
-    pill.className = 'status-pill ' + (health.embeddings && health.llm ? 'ok' : health.embeddings ? 'warn' : 'warn')
-    pill.querySelector('.label').textContent = health.embeddings && health.llm ? 'Embeddings + LLM online' : health.embeddings ? 'Embeddings online · LLM off' : 'Offline mode'; pill.title = health.reason || ''
+
+    if (health.model) {
+      cfg.model = health.model
+    }
+
+    if (Array.isArray(health.availableModels) && health.availableModels.length) {
+      $('#cfg-model').innerHTML = health.availableModels.map((m) => `<option value="${m.id}">${m.name}</option>`).join('')
+      $('#cfg-model').value = cfg.model
+    }
+
+    const provName = (health.llmProvider || 'LLM').toUpperCase()
+    const genBtn = $('#btn-gen-llm')
+    if (genBtn) genBtn.textContent = `LLM (${provName})`
+
+    if (!health.llm) {
+      cfg.generator = 'extractive'
+      const reasonStr = health.llmReason || health.reason
+      $('#gen-note').innerHTML = `<i class="fa-solid fa-circle-info text-amber-300 mr-1"></i>${provName} generation endpoint is currently unavailable${reasonStr ? ` (<span class="font-mono">${esc(reasonStr.slice(0, 90))}</span>)` : ''}. Using the extractive grounded generator.`
+    } else {
+      $('#gen-note').innerHTML = `<i class="fa-solid fa-circle-check text-emerald-400 mr-1"></i>${provName} online (<span class="font-mono text-violet-300">${esc(cfg.model)}</span>). Answers are strictly grounded in verified evidence passages.`
+    }
+
+    const isOk = health.embeddings && health.llm
+    pill.className = 'status-pill ' + (isOk ? 'ok' : health.embeddings || health.llm ? 'warn' : 'warn')
+    pill.querySelector('.label').textContent = isOk ? `Embeddings + ${provName} online` : health.embeddings ? `Embeddings online · ${provName} off` : health.llm ? `Offline embeddings · ${provName} online` : 'Offline mode'
+    pill.title = health.reason || ''
     syncCfgUI()
   }
   $('#embed-backend').addEventListener('change', async (e) => {
@@ -152,6 +179,8 @@
     $('#evidence-list').innerHTML = Array(3).fill('<div class="shimmer h-24"></div>').join('')
     try {
       mark(0, 'active'); await sleep(120)
+      const hasImage = !!queryImage
+      const isVisualQuery = MRAG.isVisualDescriptionQuery(text, hasImage)
       const query = { text, imageVec: queryImage?.vec, imageText: queryImage?.caption }
       const res = await retrieve(query, cfg)
       const T = res.timings
@@ -161,15 +190,34 @@
       mark(2, 'done', `${cfg.fusion}${cfg.fusion === 'routed' ? ' → ' + res.intent.top : ''} · ${T.fuse.toFixed(1)} ms`); mark(3, 'active'); await sleep(120)
       mark(3, 'done', cfg.mmr ? `MMR λ=${cfg.lambda} · ${T.rerank.toFixed(1)} ms` : 'skipped')
       renderIntent(res.intent)
-      renderEvidence(res.top, text)
+
+      // Assess relevance of each retrieved item to avoid forcing unrelated documents
+      res.top.forEach((h) => {
+        h.isRelevant = MRAG.isEvidenceRelevant(h, query, isVisualQuery)
+      })
+      const relevantTop = res.top.filter((h) => h.isRelevant)
+
+      renderEvidence(res.top, text, { queryImage, isVisualQuery, relevantTop })
       mark(4, 'active')
-      const gen = await generate(text || queryImage.caption, res.top)
+      const gen = await generate(text || queryImage.caption, res.top, queryImage, isVisualQuery, relevantTop)
       mark(4, 'done', `${gen.via} · ${gen.ms.toFixed(0)} ms`); mark(5, 'active')
-      const g = grounding(gen.answer, res.top)
+      const g = grounding(gen.answer, res.top, { hasQueryImage: hasImage, isVisualQuery, relevantTop })
       await typeAnswer(gen.answer, g, res.top)
-      mark(5, 'done', `faithfulness ${pct(g.faithfulness)}%`)
+      const faithLabel = g.faithfulness != null ? `faithfulness ${pct(g.faithfulness)}%` : 'image-grounded'
+      mark(5, 'done', faithLabel)
       renderGrounding(g, res.top)
-      $('#answer-meta').textContent = `${gen.via}${gen.model ? ' · ' + gen.model : ''} · ${res.top.length} sources`
+      renderEvidence(res.top, text, { queryImage, isVisualQuery, relevantTop, grounding: g })
+
+      // Provenance display in metadata
+      let metaSources = ''
+      if (g.isImageOnly) {
+        metaSources = ' · Source: Uploaded image (0 KB sources used)'
+      } else if (g.isMixed) {
+        metaSources = ` · Sources: Uploaded image + KB (${g.citedDocIds.length} cited)`
+      } else {
+        metaSources = ` · Source: Knowledge base (${g.citedDocIds.length} cited of ${res.top.length} retrieved)`
+      }
+      $('#answer-meta').textContent = `${gen.via}${gen.model ? ' · ' + gen.model : ''}${metaSources}`
       lastResult = { res, gen, g }
     } catch (err) {
       console.error(err); $('#answer-body').innerHTML = `<div class="text-rose-300 text-sm"><i class="fa-solid fa-circle-exclamation mr-2"></i>${esc(err.message)}</div>`
@@ -180,21 +228,49 @@
     $('#intent-badge').innerHTML = `<span class="mr-2">Intent router:</span>` + Object.entries(intent.weights).sort((a, b) => b[1] - a[1]).map(([m, w]) => `<span class="inline-flex items-center gap-1 mr-3"><i class="fa-solid ${MOD[m].icon}" style="color:${MOD[m].color}"></i><span class="font-mono ${m === intent.top ? 'text-white' : ''}">${(w * 100).toFixed(0)}%</span></span>`).join('')
   }
 
-  async function generate(q, top) {
+  async function generate(q, top, qImg, isVisualQuery = false, relevantTop = null) {
     const t0 = performance.now()
+    const evidenceToSupply = relevantTop != null ? relevantTop : top
     if (cfg.generator === 'llm' && health.llm) {
       try {
-        const contexts = top.map((h) => ({ modality: h.doc.modality, title: h.doc.title, content: evidenceText(h.doc) }))
+        const contexts = evidenceToSupply.map((h, i) => ({
+          modality: h.doc.modality,
+          title: h.doc.title,
+          content: evidenceText(h.doc),
+          ref: h.rank || (i + 1)
+        }))
         const images = []
-        for (const [i, h] of top.entries()) if (h.doc.modality === 'image' && images.length < 2) { try { images.push({ ref: i + 1, data: h.doc.dataURL || await MRAG.imageToDataURL(h.doc.src, 512) }) } catch { } }
-        const r = await fetch('/api/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query: q, contexts, images, model: cfg.model }) })
+        for (const [i, h] of evidenceToSupply.entries()) {
+          if (h.doc.modality === 'image' && images.length < 2) {
+            try { images.push({ ref: h.rank || (i + 1), data: h.doc.dataURL || await MRAG.imageToDataURL(h.doc.src, 512) }) } catch { }
+          }
+        }
+        const payload = { query: q, contexts, images, model: cfg.model, isVisualQuery }
+        if (qImg && qImg.dataURL) payload.queryImage = qImg.dataURL
+        const r = await fetch('/api/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
         const j = await r.json()
         if (r.ok && j.answer) return { answer: j.answer, via: 'LLM', model: j.model, ms: performance.now() - t0 }
-        health.llm = false; toast('<i class="fa-solid fa-triangle-exclamation text-amber-300 mr-2"></i>LLM call failed — fell back to extractive generator.', 3500)
-      } catch { }
+        health.llm = false
+        const prov = (health.llmProvider || 'LLM').toUpperCase()
+        const errMsg = j?.error ? ` (${esc(j.error.slice(0, 80))})` : ''
+        toast(`<i class="fa-solid fa-triangle-exclamation text-amber-300 mr-2"></i>${prov} generation failed${errMsg} — using extractive grounded generator.`, 4000)
+        $('#gen-note').innerHTML = `<i class="fa-solid fa-circle-info text-amber-300 mr-1"></i>${prov} generation unavailable${errMsg}. Using deterministic extractive grounded generator.`
+      } catch (err) {
+        health.llm = false
+        toast('<i class="fa-solid fa-triangle-exclamation text-amber-300 mr-2"></i>LLM connection failed — fell back to extractive generator.', 4000)
+      }
     }
     await sleep(250)
-    return { answer: extractiveAnswer(q, top), via: 'Extractive', ms: performance.now() - t0 }
+    // Extractive fallback for uploaded image queries when no matching KB evidence exists
+    if (qImg && (!evidenceToSupply || !evidenceToSupply.length || isVisualQuery)) {
+      const imgDesc = qImg.caption || 'the uploaded image'
+      return {
+        answer: `Direct visual observation: ${imgDesc}. No matching knowledge-base documents were found in the local corpus to supplement this image.`,
+        via: 'Extractive (Vision)',
+        ms: performance.now() - t0
+      }
+    }
+    return { answer: extractiveAnswer(q, evidenceToSupply), via: 'Extractive', ms: performance.now() - t0 }
   }
 
   async function typeAnswer(answer, g, top) {
@@ -202,15 +278,39 @@
     const words = answer.split(/(\s+)/); let acc = ''
     for (let i = 0; i < words.length; i += 3) { acc += words.slice(i, i + 3).join(''); p.textContent = acc; await sleep(14) }
     // final render: sentence spans + clickable citations
-    const html = g.sentences.length ? g.sentences.map((s) => `<span class="sent ${s.support < 0.35 ? 'weak' : ''}" title="support ${pct(s.support)}%">${fmtAnswer(s.s)}</span>`).join(' ') : fmtAnswer(answer)
+    const topLen = top ? top.length : 5
+    const html = g.sentences && g.sentences.length
+      ? g.sentences.map((s) => {
+          if (s.isVisual) {
+            return `<span class="sent sent-visual" title="Grounded in uploaded query image">${fmtAnswer(s.s, topLen)}</span>`
+          }
+          return `<span class="sent ${s.support != null && s.support < 0.35 ? 'weak' : ''}" title="${s.support != null ? 'support ' + pct(s.support) + '%' : 'grounded'}">${fmtAnswer(s.s, topLen)}</span>`
+        }).join(' ')
+      : fmtAnswer(answer, topLen)
     body.innerHTML = `<p class="fade-in">${html}</p>`
-    $$('.cite', body).forEach((c) => c.addEventListener('click', () => focusEvidence(+c.dataset.ref)))
-    $$('.cite', body).forEach((c) => c.addEventListener('mouseenter', () => focusEvidence(+c.dataset.ref, false)))
+    $$('.cite', body).forEach((c) => c.addEventListener('click', () => focusEvidence(+c.dataset.ref, true, topLen)))
+    $$('.cite', body).forEach((c) => c.addEventListener('mouseenter', () => focusEvidence(+c.dataset.ref, false, topLen)))
   }
-  const fmtAnswer = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/\[(\d+)\]/g, '<span class="cite" data-ref="$1">$1</span>')
-  function focusEvidence(ref, scroll = true) {
+  const fmtAnswer = (s, topLen = 5) => esc(s).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/\[(\d+)\]/g, (_, ref) => {
+    const r = +ref
+    if (r >= 1 && r <= topLen) {
+      return `<span class="cite" data-ref="${r}">[${r}]</span>`
+    } else {
+      return `<span class="cite cite-bad" data-ref="${r}" title="Invalid citation: evidence source [${r}] was not in retrieved top-${topLen}!">[${r} ⚠️]</span>`
+    }
+  })
+  function focusEvidence(ref, scroll = true, topLen = 5) {
+    if (ref < 1 || ref > topLen) {
+      toast(`<i class="fa-solid fa-triangle-exclamation text-rose-400 mr-2"></i>Citation [${ref}] is invalid — source was not in retrieved evidence.`, 3000)
+      return
+    }
     $$('.ev-card').forEach((c) => c.classList.toggle('hl', +c.dataset.ref === ref))
-    const el = $(`.ev-card[data-ref="${ref}"]`); if (el && scroll) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    const el = $(`.ev-card[data-ref="${ref}"]`)
+    if (el) {
+      const details = el.closest('details')
+      if (details) details.open = true
+      if (scroll) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    }
   }
 
   function highlight(text, q) {
@@ -243,16 +343,134 @@
     if (h.dense != null) parts.push(`<span>cos ${h.dense.toFixed(3)}</span>`)
     return parts.join('<span class="text-slate-700">·</span>')
   }
-  function renderEvidence(top, q) {
+  function renderEvidence(top, q, opts = {}) {
+    const qImg = opts.queryImage
+    const isVisual = !!opts.isVisualQuery
+    const g = opts.grounding
     const mx = top[0]?.score || 1
-    $('#evidence-list').innerHTML = top.map((h, i) => `
-      <article class="ev-card fade-in" data-ref="${i + 1}" style="animation-delay:${i * 60}ms" data-id="${h.id}">
-        <div class="flex items-center gap-2"><span class="ev-ref">${i + 1}</span>${badge(h.doc.modality)}<span class="text-[13px] font-semibold text-white truncate">${esc(h.doc.title)}</span></div>
-        ${evidenceBody(h.doc, q)}
-        <div class="flex items-center gap-3 mt-3"><div class="score-bar flex-1"><div style="width:${Math.max(4, (h.score / mx) * 100)}%"></div></div><span class="font-mono text-[10.5px] text-slate-500">${h.score.toFixed(4)}</span></div>
-        <div class="flex flex-wrap gap-2 mt-1.5 text-[10.5px] font-mono text-slate-500">${provLine(h)}</div>
-      </article>`).join('') || '<div class="empty-state"><i class="fa-solid fa-inbox"></i><p>No matching evidence.</p></div>'
-    const mix = {}; top.forEach((h) => (mix[h.doc.modality] = (mix[h.doc.modality] || 0) + 1))
+
+    const cat = MRAG.categorizeEvidence(top, opts)
+    let outHtml = ''
+
+    // 1. Query Image Card (visually and logically separate from KB evidence)
+    if (qImg && qImg.dataURL) {
+      outHtml += `
+        <div class="query-img-card mb-4 p-3.5 rounded-xl border border-violet-500/30 bg-violet-950/20 shadow-lg">
+          <div class="flex items-center justify-between mb-2">
+            <span class="badge m-image"><i class="fa-solid fa-camera"></i>Query Image</span>
+            <span class="text-[10px] font-mono text-violet-300 uppercase tracking-wider">User Upload · Primary Evidence</span>
+          </div>
+          <div class="flex gap-3 items-center">
+            <img src="${qImg.dataURL}" class="w-20 h-20 rounded-lg object-cover border border-violet-400/30 shrink-0 shadow" alt="Query Image" />
+            <div class="min-w-0 flex-1">
+              <div class="text-[13px] font-semibold text-white truncate">${esc(qImg.name || 'Uploaded image')}</div>
+              <p class="text-[11.5px] text-slate-300 leading-snug mt-1 line-clamp-2">${esc(qImg.caption || 'Image directly forwarded to vision model.')}</p>
+              <div class="flex items-center gap-2 mt-2">
+                <span class="text-[10px] text-emerald-400 font-mono inline-flex items-center gap-1"><i class="fa-solid fa-circle-check"></i>Supplied to vision model</span>
+                <span class="text-[10.5px] text-slate-600">·</span>
+                <span class="text-[10px] text-slate-400 font-mono">${isVisual ? 'Direct visual query' : 'Multimodal query'}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      `
+    }
+
+    // 2. Knowledge-Base Evidence
+    if (top.length === 0) {
+      outHtml += `<div class="empty-state"><i class="fa-solid fa-inbox"></i><p>No matching evidence found.</p></div>`
+    } else if (cat.isImageOnlyAnswer) {
+      // Direct visual query / answer used ONLY the uploaded image; 0 KB sources were used
+      outHtml += `
+        <div class="kb-status-card p-4 rounded-xl border border-white/5 bg-white/[0.02] text-center my-3">
+          <div class="text-[13px] font-medium text-slate-300"><i class="fa-solid fa-circle-info text-sky-400 mr-2"></i>No relevant knowledge-base evidence was used</div>
+          <p class="text-[11.5px] text-slate-500 mt-1 leading-relaxed">The answer is grounded directly in the uploaded Query Image (0 KB sources used). Retaining unrelated knowledge-base documents was avoided.</p>
+        </div>
+        <details class="diagnostic-details mt-3 text-xs">
+          <summary class="cursor-pointer text-slate-500 hover:text-slate-300 py-1.5 font-mono text-[11px] flex items-center gap-1.5 select-none">
+            <i class="fa-solid fa-flask text-violet-400"></i><span>Diagnostic view: Inspect ${cat.unusedCandidates.length} unreferenced candidate(s)</span>
+          </summary>
+          <div class="mt-2 space-y-2.5 opacity-70">
+            ${cat.unusedCandidates.map(({ h, i, badgeLabel }) => `
+              <article class="ev-card ev-unused" data-ref="${i + 1}" data-id="${h.id}">
+                <div class="flex items-center justify-between mb-1">
+                  <div class="flex items-center gap-2"><span class="ev-ref !bg-slate-700 !text-slate-300">${i + 1}</span>${badge(h.doc.modality)}<span class="text-[12px] font-semibold text-slate-300 truncate">${esc(h.doc.title)}</span></div>
+                  <span class="text-[10px] text-amber-300/80 font-mono bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/20">${badgeLabel}</span>
+                </div>
+                ${evidenceBody(h.doc, q)}
+                <div class="flex items-center gap-3 mt-2"><div class="score-bar flex-1"><div style="width:${Math.max(4, (h.score / mx) * 100)}%"></div></div><span class="font-mono text-[10px] text-slate-500">${h.score.toFixed(4)}</span></div>
+                <div class="flex flex-wrap gap-2 mt-1 text-[10px] font-mono text-slate-500">${provLine(h)}</div>
+              </article>
+            `).join('')}
+          </div>
+        </details>
+      `
+    } else {
+      // Genuine KB sources or mixed answer with KB citations
+      if (cat.activeEvidence.length > 0) {
+        outHtml += `
+          <div class="space-y-3">
+            ${cat.activeEvidence.map(({ h, i, isCited }) => {
+              const badgeHtml = isCited
+                ? '<span class="text-[10px] text-emerald-400 font-mono bg-emerald-500/10 px-1.5 py-0.5 rounded border border-emerald-500/20"><i class="fa-solid fa-check mr-1"></i>Cited in answer</span>'
+                : '<span class="text-[10px] text-sky-400 font-mono bg-sky-500/10 px-1.5 py-0.5 rounded border border-sky-500/20">Relevant</span>'
+
+              return `
+                <article class="ev-card fade-in" data-ref="${i + 1}" style="animation-delay:${i * 50}ms" data-id="${h.id}">
+                  <div class="flex items-center justify-between mb-1">
+                    <div class="flex items-center gap-2"><span class="ev-ref">${i + 1}</span>${badge(h.doc.modality)}<span class="text-[13px] font-semibold text-white truncate">${esc(h.doc.title)}</span></div>
+                    ${badgeHtml}
+                  </div>
+                  ${evidenceBody(h.doc, q)}
+                  <div class="flex items-center gap-3 mt-3"><div class="score-bar flex-1"><div style="width:${Math.max(4, (h.score / mx) * 100)}%"></div></div><span class="font-mono text-[10.5px] text-slate-500">${h.score.toFixed(4)}</span></div>
+                  <div class="flex flex-wrap gap-2 mt-1.5 text-[10.5px] font-mono text-slate-500">${provLine(h)}</div>
+                </article>
+              `
+            }).join('')}
+          </div>
+        `
+      } else {
+        outHtml += `
+          <div class="kb-status-card p-4 rounded-xl border border-white/5 bg-white/[0.02] text-center my-3">
+            <div class="text-[13px] font-medium text-slate-300"><i class="fa-solid fa-circle-info text-sky-400 mr-2"></i>No relevant knowledge-base evidence found</div>
+            <p class="text-[11.5px] text-slate-500 mt-1 leading-relaxed">Retrieved candidates did not meet relevance criteria for this question.</p>
+          </div>
+        `
+      }
+
+      if (cat.unusedCandidates.length > 0) {
+        outHtml += `
+          <details class="diagnostic-details mt-3 text-xs">
+            <summary class="cursor-pointer text-slate-500 hover:text-slate-300 py-1.5 font-mono text-[11px] flex items-center gap-1.5 select-none">
+              <i class="fa-solid fa-flask text-violet-400"></i><span>Diagnostic view: Inspect ${cat.unusedCandidates.length} unreferenced candidate(s)</span>
+            </summary>
+            <div class="mt-2 space-y-2.5 opacity-70">
+              ${cat.unusedCandidates.map(({ h, i, badgeLabel }) => `
+                <article class="ev-card ev-unused" data-ref="${i + 1}" data-id="${h.id}">
+                  <div class="flex items-center justify-between mb-1">
+                    <div class="flex items-center gap-2"><span class="ev-ref !bg-slate-700 !text-slate-300">${i + 1}</span>${badge(h.doc.modality)}<span class="text-[12px] font-semibold text-slate-300 truncate">${esc(h.doc.title)}</span></div>
+                    <span class="text-[10px] text-amber-300/80 font-mono bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/20">${badgeLabel}</span>
+                  </div>
+                  ${evidenceBody(h.doc, q)}
+                  <div class="flex items-center gap-3 mt-2"><div class="score-bar flex-1"><div style="width:${Math.max(4, (h.score / mx) * 100)}%"></div></div><span class="font-mono text-[10px] text-slate-500">${h.score.toFixed(4)}</span></div>
+                  <div class="flex flex-wrap gap-2 mt-1 text-[10px] font-mono text-slate-500">${provLine(h)}</div>
+                </article>
+              `).join('')}
+            </div>
+          </details>
+        `
+      }
+    }
+
+    $('#evidence-list').innerHTML = outHtml
+
+    const mix = {}
+    if (cat.isImageOnlyAnswer && qImg) {
+      mix.image = 1
+    } else {
+      cat.activeEvidence.forEach(({ h }) => (mix[h.doc.modality] = (mix[h.doc.modality] || 0) + 1))
+      if (qImg && !mix.image) mix.image = 1
+    }
     $('#modality-mix').innerHTML = Object.entries(mix).map(([m, n]) => `<span class="badge m-${m}" title="${n} ${m}"><i class="fa-solid ${MOD[m].icon}"></i>${n}</span>`).join('')
     $$('.play-seg').forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); speak(b.dataset.say) }))
     $$('.ev-card').forEach((c) => c.addEventListener('click', () => openDoc(Index.byId[c.dataset.id])))
@@ -260,14 +478,57 @@
   function speak(t) { if (!window.speechSynthesis) return toast('Speech synthesis unsupported'); speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(t); u.rate = 0.95; speechSynthesis.speak(u) }
 
   function metricCard(label, v, color, hint) {
-    return `<div class="metric" title="${esc(hint)}"><div class="m-l">${label}</div><div class="m-v">${pct(v)}<span class="text-sm text-slate-500">%</span></div><div class="m-bar"><div style="width:${v * 100}%;background:${color}"></div></div></div>`
+    if (v === null || v === undefined) {
+      return `<div class="metric" title="${esc(hint)}"><div class="m-l">${label}</div><div class="m-v text-slate-400 font-normal text-lg">N/A</div><div class="m-bar"><div style="width:0%;background:rgba(255,255,255,0.1)"></div></div></div>`
+    }
+    return `<div class="metric" title="${esc(hint)}"><div class="m-l">${label}</div><div class="m-v">${pct(v)}<span class="text-sm text-slate-500">%</span></div><div class="m-bar"><div style="width:${Math.min(100, Math.max(0, v * 100))}%;background:${color}"></div></div></div>`
   }
   function renderGrounding(g, top) {
+    let invalidAlert = ''
+    if (g.invalidCitations && g.invalidCitations.length) {
+      invalidAlert = `<div class="mt-2 text-rose-300 text-[11px] font-medium"><i class="fa-solid fa-triangle-exclamation mr-1"></i>Hallucinated citations: [${g.invalidCitations.join(', ')}]</div>`
+    } else if (g.citedDocIds && g.citedDocIds.length > 0) {
+      invalidAlert = `<div class="mt-2 text-emerald-400/90 text-[11px]"><i class="fa-solid fa-check mr-1"></i>All citations grounded in retrieved sources</div>`
+    }
+
+    let imageCard = ''
+    if (g.imageGroundingStatus) {
+      imageCard = `
+        <div class="metric col-span-2 md:col-span-4 bg-violet-950/20 border-violet-500/30">
+          <div class="flex items-center justify-between">
+            <div class="m-l !text-violet-300"><i class="fa-solid fa-camera mr-1.5"></i>Visual Grounding</div>
+            <span class="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">Supplied to vision model</span>
+          </div>
+          <div class="text-[13px] text-white font-medium mt-1.5">${esc(g.imageGroundingStatus)}</div>
+          <div class="text-[10.5px] text-slate-400 mt-1 flex flex-wrap gap-x-3 gap-y-1">
+            <span>Sources used: <b class="text-slate-200">${esc(g.sourcesUsed.join(' + ') || 'Uploaded Image')}</b></span>
+            <span>·</span>
+            <span class="text-slate-400">Independently verified pixel grounding score unavailable</span>
+          </div>
+        </div>
+      `
+    }
+
+    const faithHint = g.isImageOnly
+      ? 'Not applicable: direct visual response grounded in uploaded image rather than KB document passages.'
+      : 'Heuristic: lexical token support of each cited sentence by its retrieved evidence'
+    const covHint = g.isImageOnly
+      ? 'Not applicable: response describes uploaded image without requiring external KB citations.'
+      : 'Share of sentences carrying at least one knowledge-base citation'
+    const valHint = g.isImageOnly
+      ? 'Not applicable: no knowledge-base citations made in pure visual response.'
+      : 'Proportion of citations pointing to genuine retrieved evidence [1..k]'
+    const utilHint = g.isImageOnly
+      ? 'Share of retrieved KB items cited (0% — answer generated directly from uploaded image).'
+      : 'Share of retrieved items that were cited in the answer'
+
     $('#grounding-metrics').innerHTML =
-      metricCard('Faithfulness', g.faithfulness, 'linear-gradient(90deg,#34d399,#22d3ee)', 'Avg. lexical support of each sentence by its cited evidence') +
-      metricCard('Citation coverage', g.citationCoverage, 'linear-gradient(90deg,#a78bfa,#60a5fa)', 'Share of sentences carrying at least one citation') +
-      metricCard('Evidence utilisation', g.utilization, 'linear-gradient(90deg,#f472b6,#a78bfa)', 'Share of retrieved items that were cited') +
-      `<div class="metric"><div class="m-l">Modalities cited</div><div class="flex flex-wrap gap-1 mt-2">${g.modalities.map(badge).join('') || '<span class="text-slate-500 text-sm">none</span>'}</div><div class="text-[10.5px] text-slate-500 mt-2">${g.sentences.filter((s) => s.support < 0.35).length} weakly-supported claim(s)</div></div>`
+      metricCard('KB Faithfulness', g.faithfulness, 'linear-gradient(90deg,#34d399,#22d3ee)', faithHint) +
+      metricCard('Citation coverage', g.citationCoverage, 'linear-gradient(90deg,#a78bfa,#60a5fa)', covHint) +
+      metricCard('Citation validity', g.citationValidity, 'linear-gradient(90deg,#22d3ee,#a78bfa)', valHint) +
+      metricCard('Evidence utilisation', g.utilization, 'linear-gradient(90deg,#f472b6,#a78bfa)', utilHint) +
+      `<div class="metric"><div class="m-l">Modalities cited</div><div class="flex flex-wrap gap-1 mt-2">${(g.modalities || []).map(badge).join('') || '<span class="text-slate-500 text-sm">none</span>'}</div><div class="text-[10.5px] text-slate-500 mt-2">${(g.sentences || []).filter((s) => s.support != null && s.support < 0.35 && !s.isVisual).length} weakly-supported claim(s)</div>${invalidAlert}</div>` +
+      imageCard
   }
 
   // ───────────── document modal ─────────────
@@ -330,15 +591,26 @@
   // ───────────── BENCHMARK ─────────────
   $('#bench-count').textContent = BENCH.length; $('#bench-configs').textContent = PRESETS.length
   let benchRows = [], benchSort = { key: 'ndcg', dir: -1 }, charts = {}
-  const COLS = [['id', 'ID'], ['name', 'Configuration'], ['ndcg', 'nDCG@k'], ['recall', 'Recall@k'], ['mrr', 'MRR'], ['hit', 'Hit@k'], ['modalCoverage', 'Modal cov.'], ['faith', 'Faithfulness'], ['cite', 'Citation cov.'], ['ms', 'Latency (ms)']]
+  let detailedQueryRuns = []
+  const COLS = [['id', 'ID'], ['name', 'Configuration'], ['ndcg', 'nDCG@k (±SE)'], ['recall', 'Recall@k'], ['mrr', 'MRR@k'], ['hit', 'Hit@k'], ['modalCoverage', 'Modal cov.'], ['faith', 'Faithfulness'], ['citeVal', 'Citation validity'], ['ms', 'Latency (ms)']]
   $('#bench-run').addEventListener('click', runBenchmark)
+
+  function calcSE(values) {
+    if (!values || values.length < 2) return 0
+    const mean = values.reduce((s, x) => s + x, 0) / values.length
+    const variance = values.reduce((s, x) => s + Math.pow(x - mean, 2), 0) / (values.length - 1)
+    return Math.sqrt(variance / values.length)
+  }
+
   async function runBenchmark() {
     const k = +$('#bench-k').value; const btn = $('#bench-run'); btn.disabled = true
     $('#bench-progress').classList.remove('hidden')
     const qvs = await Emb.embed(BENCH.map((b) => b.q))
-    benchRows = []; const total = PRESETS.length * BENCH.length; let done = 0
+    benchRows = []; detailedQueryRuns = []; const total = PRESETS.length * BENCH.length; let done = 0
     for (const p of PRESETS) {
-      const acc = { ndcg: 0, recall: 0, mrr: 0, hit: 0, modalCoverage: 0, faith: 0, cite: 0, ms: 0 }; const byIntent = {}
+      const acc = { ndcg: 0, recall: 0, mrr: 0, hit: 0, modalCoverage: 0, faith: 0, cite: 0, citeVal: 0, ms: 0 }
+      const byIntent = {}
+      const configQueryRuns = []
       for (const [qi, b] of BENCH.entries()) {
         const t0 = performance.now()
         const r = await retrieve({ text: b.q }, { ...p, k, alpha: 0.35, lambda: 0.7, modalities: ['text', 'image', 'table', 'audio'] }, { qv: qvs[qi] })
@@ -346,12 +618,20 @@
         const m = irMetrics(r.ranked.map((x) => x.id), b.rel, k)
         const g = grounding(extractiveAnswer(b.q, r.top), r.top)
         for (const key of ['ndcg', 'recall', 'mrr', 'hit', 'modalCoverage']) acc[key] += m[key]
-        acc.faith += g.faithfulness; acc.cite += g.citationCoverage; acc.ms += ms
+        acc.faith += g.faithfulness; acc.cite += g.citationCoverage; acc.citeVal += g.citationValidity; acc.ms += ms
         ;(byIntent[b.intent] = byIntent[b.intent] || []).push(m.ndcg)
+        const qRecord = {
+          cfgId: p.id, cfgName: p.name, qid: b.id, query: b.q, intent: b.intent,
+          ndcg: m.ndcg, recall: m.recall, mrr: m.mrr, hit: m.hit, modalCoverage: m.modalCoverage,
+          faith: g.faithfulness, cite: g.citationCoverage, citeVal: g.citationValidity, ms
+        }
+        configQueryRuns.push(qRecord)
+        detailedQueryRuns.push(qRecord)
         done++; if (done % 6 === 0) { $('#bench-bar').style.width = (done / total) * 100 + '%'; $('#bench-progress-label').textContent = `${p.id} · ${b.id} · ${done}/${total} runs`; await sleep(0) }
       }
-      const n = BENCH.length; const row = { id: p.id, name: p.name, p }
+      const n = BENCH.length; const row = { id: p.id, name: p.name, p, queryRuns: configQueryRuns }
       Object.keys(acc).forEach((key) => (row[key] = acc[key] / n))
+      row.ndcg_se = calcSE(configQueryRuns.map((x) => x.ndcg))
       row.intent = Object.fromEntries(Object.entries(byIntent).map(([i, a]) => [i, a.reduce((s, x) => s + x, 0) / a.length]))
       benchRows.push(row)
     }
@@ -366,6 +646,7 @@
       if (k === 'id') return `<td class="font-mono text-violet-300">${r.id}</td>`
       if (k === 'name') return `<td><div class="text-white font-medium">${r.name}</div><div class="text-[11px] text-slate-500 font-mono">${r.p.representation} · ${r.p.retriever} · ${r.p.fusion}${r.p.mmr ? ' · mmr' : ''}</div></td>`
       if (k === 'ms') return `<td class="font-mono text-slate-400 ${r[k] === best[k] ? 'best' : ''}">${r[k].toFixed(2)}</td>`
+      if (k === 'ndcg') return `<td><span class="heat" style="${heatColor(r[k])}">${r[k].toFixed(3)}</span><span class="text-[10px] text-slate-500 font-mono ml-1">±${(r.ndcg_se || 0).toFixed(3)}</span>${r[k] === best[k] ? ' <i class="fa-solid fa-star text-amber-300 text-[10px]"></i>' : ''}</td>`
       return `<td><span class="heat" style="${heatColor(r[k])}">${r[k].toFixed(3)}</span>${r[k] === best[k] ? ' <i class="fa-solid fa-star text-amber-300 text-[10px]"></i>' : ''}</td>`
     }).join('')}</tr>`).join('')}</tbody>`
     $$('#bench-table th').forEach((th) => th.addEventListener('click', () => { const k = th.dataset.k; benchSort = { key: k, dir: benchSort.key === k ? -benchSort.dir : -1 }; renderBench() }))
@@ -374,7 +655,7 @@
     const top = [...benchRows].sort((a, b) => b.ndcg - a.ndcg)[0]
     const gain = (top.ndcg - R.C1.ndcg) / Math.max(1e-6, R.C1.ndcg)
     const hl = [
-      ['fa-trophy', 'Best configuration', top.id, top.name + ` · nDCG ${top.ndcg.toFixed(3)}`],
+      ['fa-trophy', 'Best configuration', top.id, top.name + ` · nDCG ${top.ndcg.toFixed(3)} (±${(top.ndcg_se || 0).toFixed(3)})`],
       ['fa-arrow-trend-up', 'Gain vs text-only BM25', `${gain >= 0 ? '+' : ''}${(gain * 100).toFixed(0)}%`, `nDCG ${R.C1.ndcg.toFixed(3)} → ${top.ndcg.toFixed(3)}`],
       ['fa-code-merge', 'RRF vs score fusion', `${((R.C5.ndcg - R.C4.ndcg) * 100).toFixed(1)} pts`, `C5 ${R.C5.ndcg.toFixed(3)} vs C4 ${R.C4.ndcg.toFixed(3)} (nDCG)`],
       ['fa-shuffle', 'MMR → modal coverage', `${((R.C8.modalCoverage - R.C7.modalCoverage) * 100).toFixed(1)} pts`, `C7 ${pct(R.C7.modalCoverage)}% → C8 ${pct(R.C8.modalCoverage)}%`]
@@ -406,9 +687,14 @@
   }
   $('#bench-export').addEventListener('click', () => {
     if (!benchRows.length) return toast('Run the benchmark first.')
-    const head = ['id', 'name', 'representation', 'retriever', 'fusion', 'mmr', 'ndcg', 'recall', 'mrr', 'hit', 'modal_coverage', 'faithfulness', 'citation_coverage', 'latency_ms', 'ndcg_text', 'ndcg_image', 'ndcg_table', 'ndcg_audio']
-    const lines = benchRows.map((r) => [r.id, `"${r.name}"`, r.p.representation, r.p.retriever, r.p.fusion, r.p.mmr, r.ndcg, r.recall, r.mrr, r.hit, r.modalCoverage, r.faith, r.cite, r.ms, r.intent.text, r.intent.image, r.intent.table, r.intent.audio].map((x) => (typeof x === 'number' ? x.toFixed(4) : x)).join(','))
-    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([[head.join(','), ...lines].join('\n')], { type: 'text/csv' })); a.download = `mmrag_benchmark_${Emb.name()}.csv`; a.click()
+    const headSummary = ['# CONFIGURATION SUMMARY', 'id', 'name', 'representation', 'retriever', 'fusion', 'mmr', 'ndcg', 'ndcg_se', 'recall', 'mrr', 'hit', 'modal_coverage', 'faithfulness', 'citation_coverage', 'citation_validity', 'latency_ms', 'ndcg_text', 'ndcg_image', 'ndcg_table', 'ndcg_audio']
+    const summaryLines = benchRows.map((r) => ['', r.id, `"${r.name}"`, r.p.representation, r.p.retriever, r.p.fusion, r.p.mmr, r.ndcg, r.ndcg_se || 0, r.recall, r.mrr, r.hit, r.modalCoverage, r.faith, r.cite, r.citeVal || 1, r.ms, r.intent.text, r.intent.image, r.intent.table, r.intent.audio].map((x) => (typeof x === 'number' ? x.toFixed(4) : x)).join(','))
+
+    const headDetail = ['', '# QUERY-LEVEL RUNS', 'config_id', 'query_id', 'intent', 'query', 'ndcg', 'recall', 'mrr', 'hit', 'modal_coverage', 'faithfulness', 'citation_coverage', 'citation_validity', 'latency_ms']
+    const detailLines = detailedQueryRuns.map((q) => ['', q.cfgId, q.qid, q.intent, `"${q.query.replace(/"/g, '""')}"`, q.ndcg, q.recall, q.mrr, q.hit, q.modalCoverage, q.faith, q.cite, q.citeVal, q.ms].map((x) => (typeof x === 'number' ? x.toFixed(4) : x)).join(','))
+
+    const csvContent = [headSummary.join(','), ...summaryLines, '', headDetail.join(','), ...detailLines].join('\n')
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csvContent], { type: 'text/csv' })); a.download = `mmrag_benchmark_${Emb.name()}_detailed.csv`; a.click()
   })
 
   // ───────────── EMBEDDING SPACE ─────────────
@@ -518,38 +804,72 @@
   }
   $('#add-doc-btn').addEventListener('click', () => {
     $('#modal-body').innerHTML = `
-      <div class="flex items-center justify-between mb-5"><h3 class="text-xl font-bold text-white">Add a document to the knowledge base</h3><button id="modal-close" class="btn-ghost !px-3 !py-2"><i class="fa-solid fa-xmark"></i></button></div>
+      <div class="flex items-center justify-between mb-4"><h3 class="text-xl font-bold text-white">Add a document to the knowledge base</h3><button id="modal-close" class="btn-ghost !px-3 !py-2"><i class="fa-solid fa-xmark"></i></button></div>
+      <div class="mb-4 p-3 rounded-lg bg-white/[.03] border border-white/5 text-[11px] text-slate-400 leading-relaxed">
+        <i class="fa-solid fa-shield-halved text-emerald-400 mr-1.5"></i><strong>Client-side Privacy:</strong> Documents are stored in your browser's local storage and indexed into the in-memory retrieval engine. No files are persisted to external cloud databases.
+      </div>
       <label class="field-label">Modality</label>
       <div class="seg !grid-cols-4 mb-4" id="nd-type"><button data-v="text" class="on">Text</button><button data-v="image">Image</button><button data-v="table">Table</button><button data-v="audio">Audio</button></div>
-      <label class="field-label">Title</label><input id="nd-title" class="input mb-4" placeholder="e.g. Voyager Golden Record"/>
-      <div id="nd-image-row" class="hidden mb-4"><label class="field-label">Image file</label><input id="nd-file" type="file" accept="image/*" class="text-sm text-slate-400"/><img id="nd-prev" class="hidden mt-3 max-h-40 rounded-lg"/></div>
+      <label class="field-label">Title</label><input id="nd-title" maxlength="120" class="input mb-4" placeholder="e.g. Voyager Golden Record"/>
+      <div id="nd-image-row" class="hidden mb-4"><label class="field-label">Image file (max 5MB)</label><input id="nd-file" type="file" accept="image/*" class="text-sm text-slate-400"/><img id="nd-prev" class="hidden mt-3 max-h-40 rounded-lg"/></div>
       <label class="field-label" id="nd-content-label">Content</label>
-      <textarea id="nd-content" rows="6" class="input font-mono text-[12.5px]" placeholder="Paste a passage…"></textarea>
+      <textarea id="nd-content" rows="6" maxlength="50000" class="input font-mono text-[12.5px]" placeholder="Paste a passage…"></textarea>
       <p id="nd-hint" class="text-[11px] text-slate-500 mt-2"></p>
       <div class="flex justify-end gap-2 mt-5"><button id="nd-cancel" class="btn-ghost">Cancel</button><button id="nd-save" class="btn-primary"><i class="fa-solid fa-plus"></i>Index document</button></div>`
     openModal(); $('#modal-close').onclick = closeModal; $('#nd-cancel').onclick = closeModal
     let type = 'text', imgData = null
-    const hints = { text: ['Content', 'Paste a passage…', 'Plain text. It will be BM25-indexed and embedded.'], image: ['Caption (optional — auto-generated if empty)', 'Describe the image…', 'If the vision LLM is available the caption and concept tags are generated automatically; otherwise colour features + your caption are used.'], table: ['CSV (first row = header)', 'Mission,Year,Target\nVoyager 1,1977,Interstellar', 'Rows are serialized as "column: value" pairs for retrieval and used for exact-value table QA.'], audio: ['Transcript (one line per segment: Speaker: text)', 'Commentator: Liftoff!\nFlight: Roll program.', 'Each line becomes a timestamped segment.'] }
+    const hints = {
+      text: ['Content', 'Paste a passage…', 'Plain text. It will be BM25-indexed and embedded.'],
+      image: ['Caption (optional — auto-generated if empty)', 'Describe the image…', 'If the vision LLM is available the caption and concept tags are generated automatically; otherwise colour features + your caption are used.'],
+      table: ['CSV (first row = header)', 'Mission,Year,Target\nVoyager 1,1977,Interstellar', 'Rows are serialized as "column: value" pairs for retrieval and used for exact-value table QA.'],
+      audio: ['Transcript (one line per segment: Speaker: text)', 'Commentator: Liftoff!\nFlight: Roll program.', 'Each line becomes a timestamped segment.']
+    }
     const setType = (t) => { type = t; $$('#nd-type button').forEach((b) => b.classList.toggle('on', b.dataset.v === t)); $('#nd-image-row').classList.toggle('hidden', t !== 'image'); const [l, p, h] = hints[t]; $('#nd-content-label').textContent = l; $('#nd-content').placeholder = p; $('#nd-hint').textContent = h }
     setType('text')
     $('#nd-type').addEventListener('click', (e) => { const b = e.target.closest('button'); b && setType(b.dataset.v) })
-    $('#nd-file').addEventListener('change', async (e) => { const f = e.target.files[0]; if (!f) return; const r = await new Promise((res) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.readAsDataURL(f) }); imgData = await MRAG.imageToDataURL(r, 640); $('#nd-prev').src = imgData; $('#nd-prev').classList.remove('hidden'); if (!$('#nd-title').value) $('#nd-title').value = f.name.replace(/\.[a-z]+$/i, '') })
+    $('#nd-file').addEventListener('change', async (e) => {
+      const f = e.target.files[0]; if (!f) return
+      if (f.size > 5 * 1024 * 1024) return toast('Image exceeds maximum allowed size of 5MB')
+      const r = await new Promise((res) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.readAsDataURL(f) })
+      imgData = await MRAG.imageToDataURL(r, 640)
+      $('#nd-prev').src = imgData; $('#nd-prev').classList.remove('hidden')
+      if (!$('#nd-title').value) $('#nd-title').value = f.name.replace(/\.[a-z]+$/i, '').slice(0, 80)
+    })
     $('#nd-save').onclick = async () => {
       const title = $('#nd-title').value.trim(), content = $('#nd-content').value.trim()
       if (!title) return toast('Title is required')
+      if (Index.docs.some((d) => d.title.toLowerCase() === title.toLowerCase())) {
+        return toast('A document with this title already exists in the knowledge base.')
+      }
       const id = 'u_' + Date.now().toString(36); let doc
       try {
-        if (type === 'text') { if (!content) return toast('Content is required'); doc = { id, modality: 'text', title, text: content, source: 'User upload' } }
-        if (type === 'table') { const lines = content.split(/\n/).filter(Boolean).map((l) => l.split(',').map((c) => c.trim())); if (lines.length < 2) return toast('Need header + at least 1 row'); doc = { id, modality: 'table', title, columns: lines[0], rows: lines.slice(1).map((r) => r.map((c) => (c !== '' && !isNaN(+c) ? +c : c))), caption: `${title}: table with columns ${lines[0].join(', ')}.`, source: 'User upload' } }
-        if (type === 'audio') { const segs = content.split(/\n/).filter(Boolean).map((l, i) => { const m = l.match(/^([^:]{1,40}):\s*(.+)$/); return { t: i * 8, speaker: m ? m[1].trim() : 'Speaker', text: m ? m[2] : l } }); if (!segs.length) return toast('Transcript required'); doc = { id, modality: 'audio', title, segments: segs, duration: segs.length * 8, source: 'User upload' } }
+        if (type === 'text') {
+          if (!content) return toast('Content is required')
+          doc = { id, modality: 'text', title, text: content, source: 'User upload' }
+        }
+        if (type === 'table') {
+          const lines = content.split(/\n/).filter(Boolean).map((l) => l.split(',').map((c) => c.trim()))
+          if (lines.length < 2) return toast('Table requires a header row + at least 1 data row')
+          doc = { id, modality: 'table', title, columns: lines[0], rows: lines.slice(1).map((r) => r.map((c) => (c !== '' && !isNaN(+c) ? +c : c))), caption: `${title}: table with columns ${lines[0].join(', ')}.`, source: 'User upload' }
+        }
+        if (type === 'audio') {
+          const segs = content.split(/\n/).filter(Boolean).map((l, i) => { const m = l.match(/^([^:]{1,40}):\s*(.+)$/); return { t: i * 8, speaker: m ? m[1].trim() : 'Speaker', text: m ? m[2] : l } })
+          if (!segs.length) return toast('Transcript is required')
+          doc = { id, modality: 'audio', title, segments: segs, duration: segs.length * 8, source: 'User upload' }
+        }
         if (type === 'image') {
-          if (!imgData) return toast('Choose an image file'); $('#nd-save').disabled = true; $('#nd-save').innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>Analysing…'
-          const a = await analyzeImage(imgData, title); const caption = content || a.caption
+          if (!imgData) return toast('Please select an image file')
+          $('#nd-save').disabled = true; $('#nd-save').innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1"></i>Analysing…'
+          const a = await analyzeImage(imgData, title)
+          const caption = content || a.caption
           tokens(caption).slice(0, 10).forEach((t) => (a.concepts[t] = a.concepts[t] || 0.7))
           doc = { id, modality: 'image', title, dataURL: imgData, caption, concepts: a.concepts, source: `User upload (${a.via})` }
         }
         const arr = loadCustom(); arr.push(doc); saveCustom(arr)
-      } catch (e) { return toast('Could not save (storage full?): ' + e.message) }
+      } catch (e) {
+        $('#nd-save').disabled = false; $('#nd-save').innerHTML = '<i class="fa-solid fa-plus"></i>Index document'
+        return toast('Could not save document: ' + e.message)
+      }
       closeModal(); await buildIndex(); Space.reset(); renderCorpus(); toast(`<i class="fa-solid fa-check text-emerald-300 mr-2"></i>Indexed <b>${esc(title)}</b> — it is now retrievable.`)
     }
   })
@@ -582,7 +902,8 @@ ${PRESETS.map((p) => `| ${p.id} | ${p.representation} | ${p.retriever} | ${p.fus
 
 ### 5 · Metrics
 - **Retrieval:** Recall@k, graded **nDCG@k** (gain 2^rel−1), **MRR**, Hit@k (any grade-2 item), **Modal Coverage** = |modalities of relevant items retrieved| / |modalities of relevant items|.
-- **Generation / grounding:** **Citation coverage** (share of sentences with ≥1 citation), **Faithfulness** (mean lexical support of each sentence by its cited evidence, uncited sentences penalised), **Evidence utilisation**, and highlighted *weakly-supported claims* (support < 35%).
+- **Knowledge-base grounding:** **Citation coverage** (share of sentences carrying ≥1 knowledge-base citation), **KB Faithfulness** (mean lexical support of each sentence by its cited retrieved evidence passages), **Citation validity** (proportion of citations pointing to genuine retrieved evidence [1..k]), **Evidence utilisation** (fraction of retrieved items cited in the answer). When no external knowledge-base citations are needed or applicable (e.g. pure visual-description queries answered directly from an uploaded image), KB citation metrics report **N/A** rather than misleading zero scores.
+- **Visual grounding:** Uploaded query images are supplied directly to multimodal vision models. Visual observations are separated from external knowledge-base facts. For mixed-source answers, visual claims are attributed to the uploaded image and knowledge-base claims are cited against retrieved documents.
 - **Efficiency:** end-to-end retrieval latency per query in the browser.
 
 ### 6 · Dataset

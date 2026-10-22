@@ -103,15 +103,16 @@ export const PAGE = /* html */ `<!DOCTYPE html>
       <div class="card p-5">
         <div class="card-title"><i class="fa-solid fa-wand-magic-sparkles"></i>Generator</div>
         <div class="seg mb-3" data-key="generator">
-          <button data-v="llm">LLM (GPT-5)</button><button data-v="extractive">Extractive</button>
+          <button data-v="llm" id="btn-gen-llm">LLM (Gemini)</button><button data-v="extractive">Extractive</button>
         </div>
         <select id="cfg-model" class="select mb-2">
-          <option value="gpt-5-mini">gpt-5-mini (balanced)</option>
-          <option value="gpt-5-nano">gpt-5-nano (fast)</option>
-          <option value="gpt-5">gpt-5 (best)</option>
-          <option value="gpt-5.1">gpt-5.1</option>
+          <option value="gemini-3.8-flash">gemini-3.8-flash (Gemini balanced)</option>
+          <option value="gemini-2.5-flash">gemini-2.5-flash (Gemini fast)</option>
+          <option value="gemini-2.5-pro">gemini-2.5-pro (Gemini pro)</option>
+          <option value="gpt-4o-mini">gpt-4o-mini (OpenAI)</option>
+          <option value="gpt-5-mini">gpt-5-mini (Genspark)</option>
         </select>
-        <p id="gen-note" class="text-[11px] text-slate-500 leading-relaxed">The LLM receives numbered evidence (+ the top image pixels) and must cite. The extractive generator is a deterministic, citation-preserving baseline that never hallucinates.</p>
+        <p id="gen-note" class="text-[11px] text-slate-500 leading-relaxed">The LLM receives numbered evidence (+ top image pixels) and must cite. The extractive generator is a deterministic, citation-preserving baseline that never hallucinates.</p>
       </div>
     </aside>
 
@@ -198,12 +199,12 @@ export const PAGE = /* html */ `<!DOCTYPE html>
     <div>
       <div class="eyebrow"><i class="fa-solid fa-chart-simple"></i> Comparative evaluation</div>
       <h2 class="section-h">Benchmark: <span id="bench-count"></span> graded queries × <span id="bench-configs"></span> configurations</h2>
-      <p class="text-slate-400 mt-1">Retrieval: Recall@k, nDCG@k, MRR, Hit@k (grade-2), Modal Coverage. Generation (extractive, deterministic): citation coverage &amp; faithfulness.</p>
+      <p class="text-slate-400 mt-1">Retrieval metrics (nDCG@k with standard error, Recall@k, MRR@k, Hit@k, Modal Coverage) and Grounded Generation metrics (Citation coverage, Citation validity, Faithfulness).</p>
     </div>
     <div class="flex items-center gap-3">
       <div class="flex items-center gap-2 text-sm text-slate-400">k = <select id="bench-k" class="select-sm"><option>3</option><option selected>5</option><option>10</option></select></div>
       <button id="bench-run" class="btn-primary"><i class="fa-solid fa-play"></i>Run benchmark</button>
-      <button id="bench-export" class="btn-ghost" title="Export CSV"><i class="fa-solid fa-file-csv"></i></button>
+      <button id="bench-export" class="btn-ghost" title="Export Comprehensive CSV (Summary &amp; Query-Level Runs)"><i class="fa-solid fa-file-csv"></i><span class="hidden sm:inline text-xs ml-1.5 font-medium">Export CSV</span></button>
     </div>
   </div>
   <div id="bench-progress" class="hidden mb-6"><div class="progress"><div id="bench-bar"></div></div><div id="bench-progress-label" class="text-xs text-slate-500 mt-2 font-mono"></div></div>
